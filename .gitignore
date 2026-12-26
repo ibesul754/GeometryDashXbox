@@ -13,3 +13,7 @@ local.properties
 *.cci
 *.cxi
 *.cia
+
+__pycache__/
+*.pyc
+*.dex
