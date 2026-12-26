@@ -1,0 +1,74 @@
+name: build-msix
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode base64 images (pushed as text)
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path . -Recurse -File -Filter "*.b64" | Where-Object { $_.FullName -notmatch '\\\.git\\' } | ForEach-Object {
+            $out = $_.FullName -replace '\.b64$',''
+            [System.IO.File]::WriteAllBytes($out, [Convert]::FromBase64String((Get-Content $_.FullName -Raw)))
+            Remove-Item $_.FullName -Force
+            Write-Host "Decoded $out"
+          }
+      - uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+      - name: Create self-signed test certificate
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=GeometryDashDev" -KeyUsage DigitalSignature -FriendlyName "GeometryDashDev" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          $pwd = ConvertTo-SecureString -String "geometrydash" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath GeometryDashXbox\dev.pfx -Password $pwd
+          Export-Certificate -Cert $cert -FilePath dev.cer
+      - name: NuGet restore
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          msbuild GeometryDashXbox\GeometryDashXbox.csproj /t:Restore /v:m /p:Configuration=Release /p:Platform=x64 2>&1 | Tee-Object -FilePath restore.log
+          if ($LASTEXITCODE -ne 0) { Get-Content restore.log -Tail 20 | ForEach-Object { Write-Host "::error::$_" }; exit $LASTEXITCODE }
+      - name: Build MSIX (Release x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          msbuild GeometryDashXbox\GeometryDashXbox.csproj /restore /v:m /p:Configuration=Release /p:Platform=x64 /p:AppxPackageSigningEnabled=true /p:PackageCertificateKeyFile=dev.pfx /p:PackageCertificatePassword=geometrydash /p:UapAppxPackageBuildMode=SideloadOnly 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { Select-String -Path build.log -Pattern 'error' | Select-Object -First 15 | ForEach-Object { Write-Host "::error::$($_.Line)" }; exit $LASTEXITCODE }
+      - name: Collect install files (package + certificate + dependencies)
+        if: success()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force install | Out-Null
+          $pkg = Get-ChildItem AppPackages -Recurse -File -Include *.msix,*.appx |
+            Where-Object { $_.FullName -notmatch '\\Dependencies\\' } |
+            Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $pkg) { throw "Main package not found under AppPackages" }
+          Copy-Item $pkg.FullName install\
+          Copy-Item dev.cer install\
+          $deps = @(Get-ChildItem AppPackages -Recurse -File -Include *.appx,*.msix |
+            Where-Object { $_.FullName -match '\\Dependencies\\x64\\' })
+          foreach ($d in $deps) { Copy-Item $d.FullName install\ -Force; Write-Host "Dependency: $($d.Name)" }
+          if ($deps.Count -eq 0) { Write-Host "No framework dependencies emitted (plain UWP shell, no WinUI/WebView2)." }
+          $readme = @(
+            "تثبيت Geometry Dash Launcher على Xbox Dev Mode:",
+            "1. افتح Device Portal من المتصفح.",
+            "2. Add app / Install package واختر ملف .msix الرئيسي.",
+            "3. عند طلب الشهادة اختر dev.cer.",
+            "4. أضف أي ملفات .appx أخرى في هذا المجلد كتبعيات (Dependencies) قبل Install.",
+            "5. ارفع مجلد اللعبة كاملًا (GeometryDash.exe + Resources) إلى Xbox عبر USB أو التخزين الداخلي، ثم اختره من داخل اللانشر مرة واحدة."
+          ) -join "`r`n"
+          Set-Content -Path install\اقرأني-التثبيت.txt -Value $readme -Encoding UTF8
+          Get-ChildItem install | ForEach-Object { Write-Host "install\$($_.Name)  $($_.Length) bytes" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: GeometryDash-Xbox-MSIX
+          if-no-files-found: ignore
+          path: |
+            install/**
+            AppPackages/**
+            dev.cer
+            build.log
+            restore.log
